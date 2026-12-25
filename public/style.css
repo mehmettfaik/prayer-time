@@ -199,8 +199,9 @@ body {
   z-index: 1;
   max-width: 480px;
   margin: 0 auto;
-  padding: var(--space-md);
-  padding-top: calc(var(--safe-top) + var(--space-2xl) + 20px);
+  padding-left: calc(var(--safe-left) + var(--space-md));
+  padding-right: calc(var(--safe-right) + var(--space-md));
+  padding-top: calc(max(var(--safe-top), 48px) + 32px);
   padding-bottom: calc(var(--safe-bottom) + var(--space-2xl));
 }
 
@@ -211,7 +212,7 @@ body {
 /* ── Header ── */
 .header {
   margin-bottom: var(--space-lg);
-  padding-top: 20px;
+  padding-top: 12px;
   animation: fadeInDown 0.6s ease 0.1s both;
 }
 
@@ -1073,7 +1074,8 @@ body {
 /* Small phones (320px - 374px) */
 @media (max-width: 374px) {
   .app {
-    padding: var(--space-sm);
+    padding-left: calc(var(--safe-left) + var(--space-sm));
+    padding-right: calc(var(--safe-right) + var(--space-sm));
   }
 
   .hero-prayer-name {
@@ -1125,14 +1127,16 @@ body {
 /* Regular phones (375px - 430px) */
 @media (min-width: 375px) and (max-width: 430px) {
   .app {
-    padding: var(--space-md);
+    padding-left: calc(var(--safe-left) + var(--space-md));
+    padding-right: calc(var(--safe-right) + var(--space-md));
   }
 }
 
 /* Large phones / Small tablets */
 @media (min-width: 431px) and (max-width: 768px) {
   .app {
-    padding: var(--space-lg);
+    padding-left: calc(var(--safe-left) + var(--space-lg));
+    padding-right: calc(var(--safe-right) + var(--space-lg));
     max-width: 520px;
   }
 }
@@ -1140,7 +1144,8 @@ body {
 /* Tablets */
 @media (min-width: 769px) {
   .app {
-    padding: var(--space-xl);
+    padding-left: calc(var(--safe-left) + var(--space-xl));
+    padding-right: calc(var(--safe-right) + var(--space-xl));
     max-width: 560px;
   }
 
@@ -1166,6 +1171,10 @@ body {
     align-items: flex-start;
     justify-content: center;
     padding-top: var(--space-xl);
+  }
+
+  .app {
+    padding-top: var(--space-2xl);
   }
 }
 
