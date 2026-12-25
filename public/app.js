@@ -7,6 +7,8 @@
 const DEFAULT_COORDS = { lat: 41.0082, lng: 28.9784 }; // Istanbul
 const STORAGE_KEY = 'namaz_vakitleri_coords';
 const API_ENDPOINT = '/api/prayer-times';
+const RESUME_REFRESH_COOLDOWN_MS = 5000; // Deduplicate simultaneous focus/visibility events
+const COORD_CHANGE_THRESHOLD = 0.002; // ~200m threshold for silent GPS update
 
 // Prayer icons
 const PRAYER_ICONS = {
@@ -20,8 +22,13 @@ const PRAYER_ICONS = {
 
 // ── State ──
 let countdownInterval = null;
+let countdownTargetTime = 0;
 let remainingSeconds = 0;
 let currentData = null;
+let lastFetchTime = 0;
+let isRefreshing = false;
+let swRegistration = null;
+let lastCheckedMinute = -1;
 
 // ── DOM Elements ──
 const $ = (id) => document.getElementById(id);
@@ -59,22 +66,145 @@ async function init() {
   // Register Service Worker for PWA / Add to Home Screen
   if ('serviceWorker' in navigator) {
     try {
-      await navigator.serviceWorker.register('/public/sw.js');
+      swRegistration = await navigator.serviceWorker.register('sw.js', {
+        updateViaCache: 'none'
+      });
+      swRegistration.update().catch(() => {});
     } catch (e) {
       console.warn('SW registration failed:', e);
     }
   }
 
-  // Bind events
+  // Bind manual refresh buttons
   els.refreshBtn.addEventListener('click', handleRefreshLocation);
   els.updateLocationBtn.addEventListener('click', handleRefreshLocation);
 
+  // Auto-refresh whenever the user re-opens or returns to the app/tab/PWA
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      handleAppResume();
+    }
+  });
+
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) {
+      handleAppResume(true);
+    } else {
+      handleAppResume();
+    }
+  });
+
+  window.addEventListener('focus', () => {
+    handleAppResume();
+  });
+
+  window.addEventListener('online', () => {
+    handleAppResume(true);
+  });
+
+  await initialLoad();
+}
+
+async function initialLoad() {
+  isRefreshing = true;
+  setRefreshSpinner(true);
+
   try {
-    const coords = await getCoordinates();
-    await loadPrayerTimes(coords.lat, coords.lng);
+    const saved = getSavedCoords();
+
+    if (saved) {
+      // Give fresh GPS a quick 1.5s head start so if permission is already granted
+      // we render once with the latest location; otherwise render immediately with
+      // saved coords and let fresh GPS update silently in the background.
+      updateLoadingText('Konum ve vakitler güncelleniyor...');
+      const freshPromise = requestFreshPosition(8000);
+      const quickCoords = await Promise.race([
+        freshPromise,
+        new Promise((resolve) => setTimeout(() => resolve(null), 1500))
+      ]);
+
+      if (quickCoords) {
+        await loadPrayerTimes(quickCoords.lat, quickCoords.lng);
+      } else {
+        await loadPrayerTimes(saved.lat, saved.lng);
+        // Let GPS finish in background and update if location changed
+        freshPromise.then((freshCoords) => {
+          if (freshCoords && hasCoordsChanged(saved, freshCoords)) {
+            loadPrayerTimes(freshCoords.lat, freshCoords.lng, { silent: true });
+          }
+        });
+      }
+    } else {
+      // First visit — wait for geolocation
+      updateLoadingText('Konum tespit ediliyor...');
+      const freshCoords = await requestFreshPosition(12000);
+      if (freshCoords) {
+        updateLoadingText('Vakitler yükleniyor...');
+        await loadPrayerTimes(freshCoords.lat, freshCoords.lng);
+      } else {
+        showLocationFallbackInfo();
+        await loadPrayerTimes(DEFAULT_COORDS.lat, DEFAULT_COORDS.lng);
+      }
+    }
   } catch (error) {
     console.error('Init error:', error);
     showError('Uygulama başlatılırken bir hata oluştu: ' + error.message);
+  } finally {
+    isRefreshing = false;
+    setRefreshSpinner(false);
+  }
+}
+
+/**
+ * Automatically refreshes location & prayer times whenever the app is reopened
+ * from background, tab switch, mobile home screen (PWA), or bfcache.
+ */
+async function handleAppResume(force = false) {
+  // Immediately resync countdown to real wall-clock time
+  if (countdownTargetTime > 0) {
+    syncCountdownWithClock();
+  }
+
+  const now = Date.now();
+  const countdownExpired = countdownTargetTime > 0 && now >= countdownTargetTime;
+
+  if (isRefreshing) return;
+  if (!force && !countdownExpired && lastFetchTime > 0 && (now - lastFetchTime) < RESUME_REFRESH_COOLDOWN_MS) {
+    return;
+  }
+
+  isRefreshing = true;
+  setRefreshSpinner(true);
+
+  if (swRegistration) {
+    swRegistration.update().catch(() => {});
+  }
+
+  try {
+    const saved = getSavedCoords();
+    const freshPromise = requestFreshPosition(6000);
+
+    // Wait briefly for fresh GPS, fallback to saved/default so refresh stays snappy
+    const quickCoords = await Promise.race([
+      freshPromise,
+      new Promise((resolve) => setTimeout(() => resolve(null), 1500))
+    ]);
+
+    const coordsToUse = quickCoords || saved || DEFAULT_COORDS;
+    await loadPrayerTimes(coordsToUse.lat, coordsToUse.lng, { silent: Boolean(currentData) });
+
+    if (!quickCoords) {
+      freshPromise.then((freshCoords) => {
+        if (freshCoords && hasCoordsChanged(coordsToUse, freshCoords)) {
+          loadPrayerTimes(freshCoords.lat, freshCoords.lng, { silent: true });
+        }
+      });
+    }
+  } catch (error) {
+    console.warn('Auto-refresh on resume failed:', error);
+  } finally {
+    isRefreshing = false;
+    setRefreshSpinner(false);
   }
 }
 
@@ -108,22 +238,22 @@ function clearSavedCoords() {
   }
 }
 
-async function getCoordinates() {
-  // 1. Check localStorage first
-  const saved = getSavedCoords();
-  if (saved) {
-    updateLoadingText('Vakitler yükleniyor...');
-    return saved;
-  }
+function hasCoordsChanged(a, b) {
+  if (!a || !b) return true;
+  return (
+    Math.abs(a.lat - b.lat) > COORD_CHANGE_THRESHOLD ||
+    Math.abs(a.lng - b.lng) > COORD_CHANGE_THRESHOLD
+  );
+}
 
-  // 2. Try browser geolocation
-  updateLoadingText('Konum tespit ediliyor...');
-
+/**
+ * Requests fresh GPS coordinates (maximumAge: 0).
+ * Resolves to { lat, lng } on success or null on failure/timeout.
+ */
+function requestFreshPosition(timeout = 10000) {
   return new Promise((resolve) => {
     if (!navigator.geolocation) {
-      console.warn('Geolocation not supported, using default');
-      showLocationFallbackInfo();
-      resolve(DEFAULT_COORDS);
+      resolve(null);
       return;
     }
 
@@ -134,21 +264,24 @@ async function getCoordinates() {
           lng: position.coords.longitude
         };
         saveCoords(coords.lat, coords.lng);
-        updateLoadingText('Vakitler yükleniyor...');
         resolve(coords);
       },
       (error) => {
         console.warn('Geolocation error:', error.message);
-        showLocationFallbackInfo();
-        resolve(DEFAULT_COORDS);
+        resolve(null);
       },
       {
         enableHighAccuracy: true,
-        timeout: 15000,
-        maximumAge: 60000 // 1 minute cache
+        timeout,
+        maximumAge: 0
       }
     );
   });
+}
+
+function setRefreshSpinner(active) {
+  if (!els.refreshBtn) return;
+  els.refreshBtn.classList.toggle('is-refreshing', active);
 }
 
 function updateLoadingText(text) {
@@ -161,12 +294,16 @@ function showLocationFallbackInfo() {
 }
 
 // ── API Call ──
-async function loadPrayerTimes(lat, lng) {
-  try {
-    updateLoadingText('Namaz vakitleri hesaplanıyor...');
+async function loadPrayerTimes(lat, lng, options = {}) {
+  const { silent = false } = options;
 
-    const url = `${API_ENDPOINT}?lat=${lat}&lng=${lng}`;
-    const response = await fetch(url);
+  try {
+    if (!silent) {
+      updateLoadingText('Namaz vakitleri hesaplanıyor...');
+    }
+
+    const url = `${API_ENDPOINT}?lat=${lat}&lng=${lng}&_t=${Date.now()}`;
+    const response = await fetch(url, { cache: 'no-store' });
 
     if (!response.ok) {
       throw new Error(`API hatası: ${response.status}`);
@@ -178,14 +315,19 @@ async function loadPrayerTimes(lat, lng) {
       throw new Error(data.error);
     }
 
+    lastFetchTime = Date.now();
     currentData = data;
     renderUI(data);
     startCountdown(data.nextPrayer.remainingSeconds);
-    showApp();
 
+    if (!silent || els.app.classList.contains('hidden')) {
+      showApp();
+    }
   } catch (error) {
     console.error('API Error:', error);
-    showError(error.message);
+    if (!silent || !currentData) {
+      showError(error.message);
+    }
   }
 }
 
@@ -313,7 +455,6 @@ function renderKerahat(makruh, currentMakruh) {
   });
 }
 
-
 function renderMakruhAlert(currentMakruh) {
   if (currentMakruh && currentMakruh.active) {
     els.makruhAlert.classList.remove('hidden');
@@ -324,28 +465,56 @@ function renderMakruhAlert(currentMakruh) {
   }
 }
 
-// ── Countdown Timer ──
+// ── Countdown Timer (Wall-Clock Synced) ──
 function startCountdown(seconds) {
   if (countdownInterval) {
     clearInterval(countdownInterval);
   }
 
-  remainingSeconds = seconds;
+  countdownTargetTime = Date.now() + Math.max(0, seconds) * 1000;
+  remainingSeconds = Math.max(0, seconds);
+  const now = new Date();
+  lastCheckedMinute = now.getHours() * 60 + now.getMinutes();
   updateCountdownDisplay();
 
   countdownInterval = setInterval(() => {
-    remainingSeconds--;
-
-    if (remainingSeconds <= 0) {
-      // Reload data when countdown finishes
-      clearInterval(countdownInterval);
-      const coords = getSavedCoords() || DEFAULT_COORDS;
-      loadPrayerTimes(coords.lat, coords.lng);
-      return;
-    }
-
-    updateCountdownDisplay();
+    syncCountdownWithClock();
   }, 1000);
+}
+
+function syncCountdownWithClock() {
+  const diffSeconds = Math.max(0, Math.round((countdownTargetTime - Date.now()) / 1000));
+  remainingSeconds = diffSeconds;
+
+  if (remainingSeconds <= 0) {
+    clearInterval(countdownInterval);
+    countdownInterval = null;
+    countdownTargetTime = 0;
+    updateCountdownDisplay();
+    const coords = getSavedCoords() || DEFAULT_COORDS;
+    loadPrayerTimes(coords.lat, coords.lng, { silent: Boolean(currentData) });
+    return;
+  }
+
+  updateCountdownDisplay();
+
+  // Check once per minute if a Kerahat boundary started/ended while the app remained open
+  const now = new Date();
+  const currentMinute = now.getHours() * 60 + now.getMinutes();
+  if (currentMinute !== lastCheckedMinute) {
+    lastCheckedMinute = currentMinute;
+    if (currentData && Array.isArray(currentData.makruh)) {
+      const hitBoundary = currentData.makruh.some(
+        (m) => currentMinute === m.startMin || currentMinute === m.endMin + 1
+      );
+      if (hitBoundary && !isRefreshing) {
+        const coords = getSavedCoords() || DEFAULT_COORDS;
+        loadPrayerTimes(coords.lat, coords.lng, { silent: true });
+      } else {
+        renderKerahat(currentData.makruh, currentData.currentMakruh);
+      }
+    }
+  }
 }
 
 function updateCountdownDisplay() {
@@ -360,7 +529,6 @@ function updateCountdownDisplay() {
   // Pulse animation on change
   if (els.countdownSeconds.textContent !== newSeconds) {
     els.countdownSeconds.classList.remove('pulse');
-    // Force reflow to restart animation
     void els.countdownSeconds.offsetWidth;
     els.countdownSeconds.classList.add('pulse');
   }
@@ -399,8 +567,11 @@ function showError(message) {
   els.errorMessage.textContent = message || 'Namaz vakitleri yüklenemedi.';
 }
 
-// ── Location Refresh ──
+// ── Manual Location Refresh ──
 async function handleRefreshLocation() {
+  if (isRefreshing) return;
+  isRefreshing = true;
+  setRefreshSpinner(true);
   clearSavedCoords();
 
   // Show loading
@@ -411,34 +582,17 @@ async function handleRefreshLocation() {
 
   if (countdownInterval) {
     clearInterval(countdownInterval);
+    countdownInterval = null;
   }
 
   try {
-    // Force fresh geolocation
-    const coords = await new Promise((resolve) => {
-      if (!navigator.geolocation) {
-        resolve(DEFAULT_COORDS);
-        return;
-      }
-
-      navigator.geolocation.getCurrentPosition(
-        (position) => {
-          const newCoords = {
-            lat: position.coords.latitude,
-            lng: position.coords.longitude
-          };
-          saveCoords(newCoords.lat, newCoords.lng);
-          resolve(newCoords);
-        },
-        () => {
-          resolve(DEFAULT_COORDS);
-        },
-        { enableHighAccuracy: true, timeout: 10000, maximumAge: 0 }
-      );
-    });
-
+    const freshCoords = await requestFreshPosition(10000);
+    const coords = freshCoords || DEFAULT_COORDS;
     await loadPrayerTimes(coords.lat, coords.lng);
   } catch (error) {
     showError(error.message);
+  } finally {
+    isRefreshing = false;
+    setRefreshSpinner(false);
   }
 }

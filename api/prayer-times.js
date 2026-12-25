@@ -2,10 +2,12 @@
 // Node.js 18+ runtime (built-in fetch, no dependencies needed)
 
 export default async function handler(req, res) {
-  // CORS headers
+  // CORS & No-Cache headers (always return real-time countdown & status)
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET');
-  res.setHeader('Cache-Control', 's-maxage=300, stale-while-revalidate=600');
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
 
   const { lat, lng } = req.query;
 
